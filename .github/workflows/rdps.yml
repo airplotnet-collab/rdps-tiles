@@ -1,0 +1,72 @@
+name: RDPS tiles
+
+# (2026-11-30, CN) Canada's RDPS 10 km -> Airplot-style map tiles, icing / turbulence and tephigram profiles
+# (build_rdps.py), uploaded to Cloudflare R2 (bucket rdps):
+#   https://rdps.orangecore.net/wx/meta.json      map tiles  (t/, g/)
+#   https://rdps.orangecore.net/wxp/meta.json     tephigram profiles (p/)
+# RDPS runs at 00 / 06 / 12 / 18Z; its +84 h is on the Datamart about 4-5 h later. The job wakes twice per run and
+# builds only when there is a run it has not uploaded yet (otherwise it stops after a few seconds).
+# "Run workflow" builds the newest run again (force).
+on:
+  schedule:
+    - cron: '35 4,10,16,22 * * *'
+    - cron: '35 5,11,17,23 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build even if this run is already uploaded'
+        type: boolean
+        default: true
+  push:
+    branches-ignore: [main]          # test builds on work branches (built, not uploaded)
+    paths: ['*.py', '.github/workflows/rdps.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rdps
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy requests boto3 eccodes eccodeslib
+          python -c "import eccodes; print('eccodes', eccodes.codes_get_api_version())"
+
+      - name: Build RDPS tiles
+        id: b
+        env:
+          WX_OUT: ${{ github.workspace }}/site
+          RDPS_FORCE: ${{ (github.event_name == 'workflow_dispatch' && inputs.force) || github.event_name == 'push' }}
+        run: |
+          [ "$RDPS_FORCE" = "true" ] && export RDPS_FORCE=1 || export RDPS_FORCE=0
+          python build_rdps.py
+
+      - name: Size
+        if: steps.b.outputs.skip == '0'
+        run: |
+          du -sh site/wx site/wxp; ls site/wx/t | wc -l
+          echo "::notice title=RDPS::run ${{ steps.b.outputs.run }}: $(du -sh site | cut -f1) in $(ls site/wx/t | wc -l) map tiles"
+
+      - name: Upload to Cloudflare R2 (rdps.orangecore.net)
+        if: steps.b.outputs.skip == '0' && github.ref == 'refs/heads/main'
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          python upload_r2.py site/wx wx
+          python upload_r2.py site/wxp wxp
