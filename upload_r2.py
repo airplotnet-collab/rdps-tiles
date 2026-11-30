@@ -16,6 +16,7 @@ need = ["R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"
 if not all(os.environ.get(k) for k in need):
     print("::warning title=R2::R2 secrets not set - not uploaded (" + ", ".join(k for k in need if not os.environ.get(k)) + ")")
     sys.exit(0)
+for k in need: os.environ[k] = os.environ[k].strip()   # (2026-11-30) a key pasted with a space / new line at the end
 import boto3
 from botocore.config import Config
 s3 = boto3.client("s3", endpoint_url="https://%s.r2.cloudflarestorage.com" % os.environ["R2_ACCOUNT_ID"],
