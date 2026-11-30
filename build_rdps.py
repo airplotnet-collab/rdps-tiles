@@ -311,6 +311,13 @@ def main():
                 L[("t", p)], L[("r", p)], L[("gh", p)], L[("u", p)], L[("v", p)] = f["t%d" % p], f["r%d" % p], f["z%d" % p], f["u%d" % p], f["v%d" % p]
             for p in WLEV:
                 if np.isfinite(f["w%d" % p]).any(): L[("w", p)] = f["w%d" % p]
+            # (2026-11-30) RDPS gives the vertical velocity at 850 / 700 / 500 / 250 hPa only; ECMWF has every level. The lift
+            # at the other icing levels, so the icing rules see the same thing on both: 600 / 400 halfway between their
+            # neighbours, 925 / 1000 from 850, weaker towards the ground (x 0.75 / x 0.4)
+            W = lambda q: L.get(("w", q))
+            if W(700) is not None and W(500) is not None: L[("w", 600)] = (W(700) + W(500)) / 2
+            if W(500) is not None and W(250) is not None: L[("w", 400)] = (W(500) + W(250)) / 2
+            if W(850) is not None: L[("w", 925)] = W(850) * 0.75; L[("w", 1000)] = W(850) * 0.4
             t2 = f["t2"]
             ic = icing_turb.icing(L, elev, t2, f["cape"], f["tp"] if h > 0 else None, f["sf"] if h > 0 else None, f["lcc"], f["mcc"], G["lat"], RES)
             tr_ = icing_turb.turbulence(L, elev, f["u10"], f["v10"], f["gust"], G["lat"], RES)
