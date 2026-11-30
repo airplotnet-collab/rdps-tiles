@@ -41,6 +41,7 @@ from vis_rules import vis_sm
 STEPS = list(range(0, 85, 3))                   # +0 .. +84 h every 3 h
 NS = len(STEPS)
 RES, TILE = 0.1, 10
+LAT0, LON0 = (20, 90), (-180, -40)               # the tiles kept (south-west corners): 20-90 N, 180-40 W
 TP = int(round(TILE / RES)) + 1                 # 101 points per side (edges shared)
 PRES, PTHIN = 0.2, 2                            # profile tiles: every 2nd point (0.2 deg)
 PTP = int(round(TILE / PRES)) + 1               # 51
@@ -77,7 +78,7 @@ def fname(run, h, var, lvl):
 
 def find_run():
     """the newest run whose +84 h is out."""
-    now = dt.datetime.utcnow().replace(minute=0, second=0, microsecond=0)
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, minute=0, second=0, microsecond=0)
     for back in range(0, 37, 6):
         c = now - dt.timedelta(hours=back); c = c.replace(hour=c.hour - c.hour % 6)
         try:
@@ -144,10 +145,9 @@ def setup_grid(lat, lon):
     xyz = lambda la, lo: np.stack([np.cos(np.radians(la)) * np.cos(np.radians(lo)), np.cos(np.radians(la)) * np.sin(np.radians(lo)), np.sin(np.radians(la))], -1)
     tree = cKDTree(xyz(lat.ravel(), lon.ravel()))
     # candidate tiles: 10 deg squares touching the domain; kept when at least 5 % of the square has RDPS data
-    tiles = []
-    for la0 in range(int(np.floor(lat.min() / TILE) * TILE), int(np.ceil(lat.max() / TILE) * TILE), TILE):
-        for lo0 in range(-180, 180, TILE):
-            if la0 + TILE > 90: continue
+    tiles = []   # (2026-11-30) North America only: 20-90 N, 180-40 W (the RDPS grid also reaches over the pole to Europe / Asia)
+    for la0 in range(LAT0[0], LAT0[1], TILE):
+        for lo0 in range(LON0[0], LON0[1], TILE):
             g_la = la0 + TILE - np.arange(0, TP, 10) * RES; g_lo = lo0 + np.arange(0, TP, 10) * RES
             LA, LO = np.meshgrid(g_la, g_lo, indexing="ij")
             d, _ = tree.query(xyz(LA.ravel(), LO.ravel()))
@@ -238,13 +238,13 @@ def main():
     ZDAM = [False]; elev = None; mp = None; dp = None; pp = None; units_seen = {}; t00 = time.time(); nbytes = 0; missing = {}
     def fetch(h):
         out = {}
-        jobs = [(k, url_of(run, h, var, lvl)) for k, var, lvl in wanted(h)]
-        with ThreadPoolExecutor(12) as ex:
+        jobs = [(k, url_of(run, h, var, lvl)) for k, var, lvl in wanted(h)] + ([("WS10", url_of(run, h, "WindSpeed", "AGL-10m")), ("WD10", url_of(run, h, "WindDir", "AGL-10m"))] if h == 3 else [])
+        with ThreadPoolExecutor(16) as ex:
             for (k, u), b in zip(jobs, ex.map(lambda j: get(j[1]), jobs)):
                 if b is not None: out[k] = b
         return h, out
-    pool = ThreadPoolExecutor(2)   # the next step downloads while this one is decoded
-    futs = [pool.submit(fetch, h) for h in STEPS[:2]]; nxt = 2
+    pool = ThreadPoolExecutor(3)   # the next steps download while this one is decoded
+    futs = [pool.submit(fetch, h) for h in STEPS[:3]]; nxt = 3
     for k, h in enumerate(STEPS):
         _, raw = futs[k].result()
         if nxt < NS: futs.append(pool.submit(fetch, STEPS[nxt])); nxt += 1
@@ -328,6 +328,12 @@ def main():
                 np.mean(f["vis"][ok] < 3), np.mean((dp["icg"][k][ok] % 4 >= 2) & (dp["icg"][k][ok] != 255)), np.mean((dp["trb"][k][ok] % 4 >= 2) & (dp["trb"][k][ok] != 255))))
         if k == 1:
             log("units seen:", json.dumps(units_seen))
+            # (2026-11-30) wind check: our u / v (grid-relative, turned to true north) against the Datamart's own speed / direction at 10 m
+            if "WS10" in F and "WD10" in F and "U10" in F:
+                e, n = to_true(F["U10"][0], F["V10"][0]); ws, wd = F["WS10"][0], F["WD10"][0]; m = np.isfinite(ws) & (ws > 3) & np.isfinite(e)
+                mydir = (np.degrees(np.arctan2(-e, -n)) + 360) % 360; d = np.abs((mydir - wd + 540) % 360 - 180)[m]
+                log("wind check (10 m, > 3 units): direction difference median %.1f deg, 95%% %.1f deg; speed ratio median %.3f (units: %s / %s)" % (
+                    np.median(d), np.percentile(d, 95), np.median((np.hypot(e, n)[m]) / ws[m]), F["U10"][1], F["WS10"][1]))
             # wind check: our true-north wind against the Datamart's own speed / direction is not downloaded; check the
             # rotation is sane instead: the grid's j axis should point roughly north (|angle| < 60 deg) over Alberta
             jdir = np.degrees(np.arctan2(G["je"], G["jn"])); log("grid j-axis direction from north: %.0f .. %.0f deg" % (np.nanmin(jdir), np.nanmax(jdir)))
@@ -340,7 +346,7 @@ def main():
     write(run, elev, mp, dp, pp)
 
 def write(run, elev, mp, dp, pp):
-    tiles = G["tiles"]; rs = run.strftime("%Y-%m-%dT%H:%MZ"); made = dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%MZ")
+    tiles = G["tiles"]; rs = run.strftime("%Y-%m-%dT%H:%MZ"); made = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     elev_p = np.clip(np.round(elev), -500, 9000).astype("<i2")
     ATTR = "Contains information from Environment and Climate Change Canada (MSC open data, RDPS)."
     vdesc = lambda V: [{"name": n, "type": t, "scale": sc, "offset": off, "tr": tr, "missing": MISSING[t]} for n, t, sc, off, tr in V]
