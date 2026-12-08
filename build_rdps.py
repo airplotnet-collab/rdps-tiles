@@ -90,6 +90,11 @@ def find_run():
 
 # ── the fields: (key, Datamart variable, level) ──
 LEVELS = [1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150]   # profile / icing levels
+# (2026-12-07, CN) extra low levels for the low-level jet and the tephigram (RDPS has 1015 / 1000 / 985 / 970 / 950 / 925 / 900 / 875 / 850 hPa):
+# 970 / 950 / 900 hPa - wind and height in the map tiles (wx.html's LLJ layer), every field in the profile tiles (tephigram). Not in LEVELS:
+# the icing / turbulence rules and the cloud layers keep their levels.
+XLEV = [970, 950, 900]
+PLEV = sorted(LEVELS + XLEV, reverse=True)   # the profile tiles' levels
 WLEV = [850, 700, 500, 250]
 def wanted(h):
     W = [("t2", "AirTemp", "AGL-2m"), ("td2", "DewPoint", "AGL-2m"), ("msl", "Pressure_MSL", None), ("sp", "Pressure", "Sfc"),
@@ -101,7 +106,7 @@ def wanted(h):
               ("pl", "IcePellets-Accum3h", "Sfc"), ("snow", "Snow-Accum3h", "Sfc")]
     else:
         W += [("orog", "GeopotentialHeight", "Sfc")]
-    for p in LEVELS:
+    for p in LEVELS + XLEV:
         L = "IsbL-%04d" % p
         W += [("t%d" % p, "AirTemp", L), ("r%d" % p, "RelativeHumidity", L), ("z%d" % p, "GeopotentialHeight", L),
               ("U%d" % p, "WindU", L), ("V%d" % p, "WindV", L)]
@@ -199,11 +204,16 @@ VARS = [("t2", "i2", 0.1, 0.0, "lin"), ("td2", "i2", 0.1, 0.0, "lin"), ("msl", "
         ("u250", "i1", 2.0, 0.0, "lin"), ("v250", "i1", 2.0, 0.0, "lin"), ("t300", "i1", 1.0, 0.0, "lin"), ("t250", "i1", 1.0, 0.0, "lin"),
         ("z300", "i2", 1.0, 0.0, "lin"), ("z250", "i2", 1.0, 0.0, "lin"), ("r300", "u1", 1.0, 0.0, "lin"), ("r250", "u1", 1.0, 0.0, "lin"),
         ("u100", "i1", 1.0, 0.0, "lin"), ("v100", "i1", 1.0, 0.0, "lin"),
-        ("fzra", "u1", 0.05, 0.0, "sqrt"), ("pl", "u1", 0.05, 0.0, "sqrt")]   # RDPS only: freezing rain / ice pellets in the 3 h before, mm
+        ("fzra", "u1", 0.05, 0.0, "sqrt"), ("pl", "u1", 0.05, 0.0, "sqrt"),   # RDPS only: freezing rain / ice pellets in the 3 h before, mm
+        # (2026-12-07, CN) the low-level jet (wx.html): wind at 925 hPa (as the ECMWF tiles), wind + height at 970 / 950 / 900 hPa - at the end, the fields before keep their place
+        ("u925", "i1", 1.0, 0.0, "lin"), ("v925", "i1", 1.0, 0.0, "lin"),
+        ("u970", "i1", 1.0, 0.0, "lin"), ("v970", "i1", 1.0, 0.0, "lin"), ("z970", "i2", 1.0, 0.0, "lin"),
+        ("u950", "i1", 1.0, 0.0, "lin"), ("v950", "i1", 1.0, 0.0, "lin"), ("z950", "i2", 1.0, 0.0, "lin"),
+        ("u900", "i1", 1.0, 0.0, "lin"), ("v900", "i1", 1.0, 0.0, "lin"), ("z900", "i2", 1.0, 0.0, "lin")]
 DVARS = [("icg", "u1", 1.0, 0.0, "lin"), ("icgb", "u1", 2.0, 0.0, "lin"), ("icgt", "u1", 2.0, 0.0, "lin"),
          ("trb", "u1", 1.0, 0.0, "lin"), ("trbb", "u1", 2.0, 0.0, "lin"), ("trbt", "u1", 2.0, 0.0, "lin"), ("fzl", "u1", 2.0, 0.0, "lin")]
 PVARS = []
-for p in LEVELS:
+for p in PLEV:   # (2026-12-07) + 970 / 950 / 900 hPa
     PVARS += [("t%d" % p, "i2", 0.1, 0.0, "lin"), ("r%d" % p, "u1", 1.0, 0.0, "lin"), ("z%d" % p, "i2", 1.0, 0.0, "lin"),
               ("u%d" % p, "i1", 1.0 if p >= 400 else 2.0, 0.0, "lin"), ("v%d" % p, "i1", 1.0 if p >= 400 else 2.0, 0.0, "lin")]
 PVARS += [("w%d" % p, "i1", 0.05, 0.0, "lin") for p in WLEV[:3]] + [("sp", "i2", 0.1, 1000.0, "lin")]
@@ -275,14 +285,14 @@ def main():
         f["u10"], f["v10"] = wind("U10", "V10")
         u80, v80 = wind("U80", "V80"); u120, v120 = wind("U120", "V120"); f["u100"], f["v100"] = (u80 + u120) / 2, (v80 + v120) / 2
         f["gust"] = R("gust", kt); f["tcc"] = R("tcc", pct); f["cape"] = R("cape"); f["tclw"] = R("tclw")
-        for p in LEVELS:
+        for p in LEVELS + XLEV:
             f["t%d" % p], f["r%d" % p], f["z%d" % p] = R("t%d" % p, kelvin), np.clip(R("r%d" % p), 0, 100), R("z%d" % p, metres)
             f["u%d" % p], f["v%d" % p] = wind("U%d" % p, "V%d" % p)
         for p in WLEV: f["w%d" % p] = R("w%d" % p)
         # heights: metres (geopotential metres); a 500 hPa height under 1,000 means decametres
         if np.nanmedian(f["z500"]) < 1000:
             if k == 0: log("  heights look like decametres (z500 median %.0f) - x10" % np.nanmedian(f["z500"]))
-            for p in LEVELS: f["z%d" % p] = f["z%d" % p] * 10.0
+            for p in LEVELS + XLEV: f["z%d" % p] = f["z%d" % p] * 10.0
             ZDAM[0] = True
         if h > 0:
             for a in ("tp", "rain", "fzra", "pl", "snow"): f[a] = np.maximum(0, R(a, mm))
@@ -378,7 +388,7 @@ def write(run, elev, mp, dp, pp):
                     "note": "model icing / turbulence / freezing level: Airplot's rules of thumb (icing_turb.py) on RDPS fields, not a forecaster's GFA"}}
     json.dump(meta, open(OUT + "/wx/meta.json", "w"))
     pmeta = {"model": "RDPS", "source": "Environment and Climate Change Canada RDPS 10 km, thinned to 0.2 deg", "attribution": ATTR, "run": rs, "made": made,
-             "steps": STEPS, "levels": LEVELS, "wlevels": WLEV[:3], "tile": TILE, "res": PRES, "n": PTP, "dir": "p/", "tiles": ["%d_%d" % t for t in tiles],
+             "steps": STEPS, "levels": PLEV, "wlevels": WLEV[:3], "tile": TILE, "res": PRES, "n": PTP, "dir": "p/", "tiles": ["%d_%d" % t for t in tiles],
              "vars": vdesc(PVARS), "order": "per variable: [step][row from north][col from west]"}
     json.dump(pmeta, open(OUT + "/wxp/meta.json", "w"))
     log("tiles: %d map (%.0f MB), icing / turbulence (%.0f MB), profiles (%.0f MB)" % (len(tiles), tot["t"] / 1e6, tot["g"] / 1e6, tot["p"] / 1e6))
