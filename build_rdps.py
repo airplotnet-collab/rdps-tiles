@@ -36,6 +36,7 @@ import numpy as np
 import requests
 
 import icing_turb
+import llj   # (2026-12-08) the low-level jet (the same llj.py as Airplot's ECMWF tiles)
 from vis_rules import vis_sm
 
 STEPS = list(range(0, 85, 3))                   # +0 .. +84 h every 3 h
@@ -210,6 +211,10 @@ VARS = [("t2", "i2", 0.1, 0.0, "lin"), ("td2", "i2", 0.1, 0.0, "lin"), ("msl", "
         ("u970", "i1", 1.0, 0.0, "lin"), ("v970", "i1", 1.0, 0.0, "lin"), ("z970", "i2", 1.0, 0.0, "lin"),
         ("u950", "i1", 1.0, 0.0, "lin"), ("v950", "i1", 1.0, 0.0, "lin"), ("z950", "i2", 1.0, 0.0, "lin"),
         ("u900", "i1", 1.0, 0.0, "lin"), ("v900", "i1", 1.0, 0.0, "lin"), ("z900", "i2", 1.0, 0.0, "lin")]
+# (2026-12-08, CN) the low-level jet, worked out here once (llj.py - the same test as wx.html's LLJ layer): llju / lljv = the jet wind (kt, missing
+# where no jet), lljh = core height (m above the ground), lljk = core level code, llji = surface inversion under it. At the end (the fields before keep their place).
+VARS += llj.VARS
+LLJAX = []   # (2026-12-08) the jet core lines per step -> wx/llj.json
 DVARS = [("icg", "u1", 1.0, 0.0, "lin"), ("icgb", "u1", 2.0, 0.0, "lin"), ("icgt", "u1", 2.0, 0.0, "lin"),
          ("trb", "u1", 1.0, 0.0, "lin"), ("trbb", "u1", 2.0, 0.0, "lin"), ("trbt", "u1", 2.0, 0.0, "lin"), ("fzl", "u1", 2.0, 0.0, "lin")]
 PVARS = []
@@ -227,6 +232,17 @@ def pack(dtype, scale, offset, tr, arr):
     lo, hi = LIMITS[dtype]; m = ~np.isfinite(a)
     a = np.clip(np.round(np.nan_to_num(a)), lo, hi); a[m] = MISSING[dtype]
     return a.astype(NPT[dtype])
+
+def mosaic(*arrs):
+    """(2026-12-08) tile arrays (tiles, TP, TP) -> one grid, 90 N .. 20 N (rows) x 180 W .. 40 W (columns), NaN where no tile."""
+    H, W = int(round((90 - LAT0[0]) / RES)) + 1, int(round((LON0[1] - LON0[0]) / RES)) + 1; out = []
+    for a in arrs:
+        M = np.full((H, W), np.nan, np.float32)
+        for i, (la0, lo0) in enumerate(G["tiles"]):
+            r0, c0 = int(round((90 - (la0 + TILE)) / RES)), int(round((lo0 - LON0[0]) / RES))
+            M[r0:r0 + TP, c0:c0 + TP] = np.where(np.isfinite(a[i]), a[i], M[r0:r0 + TP, c0:c0 + TP])
+        out.append(M)
+    return out
 
 def cover(rh):
     """cloud fraction (%) of a level from its humidity (none under 80 %, full at 100 %) - RDPS gives total cover only."""
@@ -311,6 +327,18 @@ def main():
             f["lcc"], f["mcc"], f["hcc"] = [np.minimum(c, np.nan_to_num(f["tcc"], nan=100)) for c in (f["lcc"], f["mcc"], f["hcc"])]
         f["vis"] = vis_sm(f["t2"], f["td2"], np.hypot(f["u10"], f["v10"]), f["tp"], f["sf"])
         f["vis"] = np.where(np.isfinite(f["t2"]), f["vis"], np.nan)
+        # (2026-12-08) the low-level jet: 100 m, 970 / 950 / 925 / 900 / 850 / 700 hPa; the core lines on the whole RDPS area (the tiles as one grid)
+        try:
+            lev = {p: {"u": f["u%d" % p], "v": f["v%d" % p], "z": f["z%d" % p]} for p in (970, 950, 925, 900, 850, 700)}
+            lev[1000] = {"z": f["z1000"]}; lev[925]["t"] = f["t925"]; lev[850]["t"] = f["t850"]
+            f.update(llj.fields(f["u10"], f["v10"], f["u100"], f["v100"], elev, f["t2"], lev))
+            LLJAX.append(llj.axes(*mosaic(np.hypot(f["llju"], f["lljv"]), f["llju"], f["lljv"]), 90.0, -180.0, RES, wrap=False, max_n=40))
+            if k in (0, 1) or h % 24 == 0:
+                log("  +%02d h low-level jet: %.3f of the points, %d core lines" % (h, np.mean(np.isfinite(f["llju"])), len(LLJAX[-1])))
+        except Exception as e:
+            log("  +%d h low-level jet failed: %s" % (h, e))
+            for n in llj.NAMES: f[n] = np.full(G["shape"], np.nan, np.float32)
+            LLJAX.append([])
         for n, t, sc, off, tr in VARS: mp[n][k] = pack(t, sc, off, tr, f[n])
         # profiles: every 2nd point
         for n, t, sc, off, tr in PVARS: pp[n][k] = pack(t, sc, off, tr, f[n][:, ::PTHIN, ::PTHIN])
@@ -386,6 +414,11 @@ def write(run, elev, mp, dp, pp):
             "gfa": {"dir": "g/", "steps": STEPS, "icgTypes": ["RIME", "MXD", "CLR"], "trbCauses": ["", "MECH", "LEE", "WS", "CAT"], "vars": vdesc(DVARS),
                     "order": "per variable: [step][row from north][col from west]",
                     "note": "model icing / turbulence / freezing level: Airplot's rules of thumb (icing_turb.py) on RDPS fields, not a forecaster's GFA"}}
+    if len(LLJAX) == len(STEPS):   # (2026-12-08) the jet core lines, written before meta.json
+        meta["llj"] = "llj.json"
+        json.dump({"run": rs, "made": made, "steps": STEPS, "axes": LLJAX,
+                   "note": "low-level jet core lines (llj.py): per step a list of {k: core speed kt, p: [lat, lon, ...] upstream to downstream}"}, open(OUT + "/wx/llj.json", "w"), separators=(",", ":"))
+        log("llj.json %d kB, %d jet core lines" % (os.path.getsize(OUT + "/wx/llj.json") / 1e3, sum(len(a) for a in LLJAX)))
     json.dump(meta, open(OUT + "/wx/meta.json", "w"))
     pmeta = {"model": "RDPS", "source": "Environment and Climate Change Canada RDPS 10 km, thinned to 0.2 deg", "attribution": ATTR, "run": rs, "made": made,
              "steps": STEPS, "levels": PLEV, "wlevels": WLEV[:3], "tile": TILE, "res": PRES, "n": PTP, "dir": "p/", "tiles": ["%d_%d" % t for t in tiles],
