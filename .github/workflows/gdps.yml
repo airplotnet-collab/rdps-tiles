@@ -1,0 +1,70 @@
+name: GDPS tiles
+
+# (2026-12-14, CN) Canada's GDPS 15 km -> Airplot-style map tiles (build_gdps.py), +60 to +240 h every 3 h, 0.2 deg,
+# 30-80 N / 170-50 W, uploaded to Cloudflare R2 (bucket rdps):
+#   https://rdps.orangecore.net/gdps/meta.json     map tiles (t/), low-level jet lines (llj.json)
+# wx.html uses it after RDPS ends (+84 h), before the ECMWF extended set.
+# GDPS runs at 00 / 12Z; its +240 h is on the Datamart roughly 4-6 h later. The job wakes twice per run and
+# builds only when there is a run it has not uploaded yet (otherwise it stops after a few seconds).
+# "Run workflow" (or wx.html's Re-run data) builds the newest run again (force).
+on:
+  schedule:
+    - cron: '50 4,16 * * *'
+    - cron: '50 6,18 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build even if this run is already uploaded'
+        type: boolean
+        default: true
+  push:
+    branches-ignore: [main]          # test builds on work branches (built, not uploaded)
+    paths: ['build_gdps.py', '.github/workflows/gdps.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gdps
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy requests boto3 eccodes eccodeslib
+          python -c "import eccodes; print('eccodes', eccodes.codes_get_api_version())"
+
+      - name: Build GDPS tiles
+        id: b
+        env:
+          WX_OUT: ${{ github.workspace }}/site
+          GDPS_FORCE: ${{ (github.event_name == 'workflow_dispatch' && inputs.force) || github.event_name == 'push' }}
+        run: |
+          [ "$GDPS_FORCE" = "true" ] && export GDPS_FORCE=1 || export GDPS_FORCE=0
+          python build_gdps.py
+
+      - name: Size
+        if: steps.b.outputs.skip == '0'
+        run: |
+          du -sh site/gdps; ls site/gdps/t | wc -l
+          echo "::notice title=GDPS::run ${{ steps.b.outputs.run }}: $(du -sh site/gdps | cut -f1) in $(ls site/gdps/t | wc -l) map tiles"
+
+      - name: Upload to Cloudflare R2 (rdps.orangecore.net/gdps)
+        if: steps.b.outputs.skip == '0' && github.ref == 'refs/heads/main'
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python upload_r2.py site/gdps gdps
