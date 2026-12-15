@@ -91,6 +91,12 @@ def find_run():
     raise SystemExit("no complete GDPS run found")
 
 # ── the fields: (key, Datamart variable, level) ──
+# (2026-12-14, CN) precipitation: the totals since the run start ("-Accum"), not the 3 h files - those stop after about +168 h
+# (the first run had no precipitation from +171 h). Each step's amount = this total - the last total; a step without the
+# file gets an equal share of the next step's difference.
+ACC = ["tp", "rain", "fzra", "pl", "snow"]
+ACC_W = [("tpT", "Precip-Accum", "Sfc"), ("rainT", "Rain-Accum", "Sfc"), ("fzraT", "FreezingRain-Accum", "Sfc"),
+         ("plT", "IcePellets-Accum", "Sfc"), ("snowT", "Snow-Accum", "Sfc")]
 LEVELS = [1000, 925, 850, 700, 500, 300, 250]   # temperature / humidity / height / wind levels of the map tiles
 XLEV = [970, 950, 900]                          # the low-level jet: wind and height
 def wanted(h):
@@ -98,8 +104,7 @@ def wanted(h):
          ("U10", "WindU", "AGL-10m"), ("V10", "WindV", "AGL-10m"), ("U80", "WindU", "AGL-80m"), ("V80", "WindV", "AGL-80m"),
          ("U120", "WindU", "AGL-120m"), ("V120", "WindV", "AGL-120m"), ("gust", "WindGust", "AGL-10m"),
          ("tcc", "TotalCloudCover", "Sfc"), ("cape", "CAPE", "Sfc"), ("tclw", "CloudWater", "EAtm"),
-         ("tp", "Precip-Accum3h", "Sfc"), ("rain", "Rain-Accum3h", "Sfc"), ("fzra", "FreezingRain-Accum3h", "Sfc"),
-         ("pl", "IcePellets-Accum3h", "Sfc"), ("snow", "Snow-Accum3h", "Sfc")]
+         ] + ACC_W
     for p in LEVELS:
         L = "IsbL-%04d" % p
         W += [("t%d" % p, "AirTemp", L), ("r%d" % p, "RelativeHumidity", L), ("z%d" % p, "GeopotentialHeight", L)]
@@ -247,6 +252,12 @@ def main():
     except Exception as e:
         log("  ground height file:", str(e)[:80])
     elev = None; mp = None; units_seen = {}; t00 = time.time(); nbytes = 0; missing = {}
+    # the totals at the step before the first one (the first step's amounts are the difference from them)
+    prevT = {}; pend = []; lastF = {}; held = {}
+    with ThreadPoolExecutor(8) as ex:
+        for (k_, var, lvl), b in zip(ACC_W, ex.map(lambda w: get(url_of(run, STEPS[0] - 3, w[1], w[2]), tries=3), ACC_W)):
+            if b is not None: v, u = decode(b); prevT[k_] = regrid(mm(v, u))
+    log("precipitation totals at +%d h: %s" % (STEPS[0] - 3, sorted(prevT)))
     def fetch(h):
         out = {}
         jobs = [(k, url_of(run, h, var, lvl)) for k, var, lvl in wanted(h)] + ([("WS10", url_of(run, h, "WindSpeed", "AGL-10m")), ("WD10", url_of(run, h, "WindDir", "AGL-10m"))] if h == STEPS[1] else [])
@@ -267,6 +278,10 @@ def main():
             mp = {n: np.full((NS,) + G["shape"], MISSING[t], NPT[t]) for n, t, *_ in VARS}
         miss = [key for key, *_ in wanted(h) if key not in F]
         if miss: missing[h] = miss
+        # (2026-12-14) a field missing at this step (after +144 h some come every 6 h only): the step before's value
+        for key in miss:
+            if key in lastF and not key.endswith("T"): F[key] = lastF[key]; held[key] = held.get(key, 0) + 1
+        lastF = {key: val for key, val in F.items() if not key.endswith("T")}
         R = lambda key, conv=None: (regrid(conv(*F[key]) if conv else F[key][0]) if key in F else np.full(G["shape"], np.nan, np.float32))
         def wind(Ukey, Vkey):
             if Ukey not in F or Vkey not in F: n = np.full(G["shape"], np.nan, np.float32); return n, n
@@ -298,9 +313,20 @@ def main():
         if np.nanmedian(f["z500"]) < 1000:   # decametres
             if k == 0: log("  heights look like decametres (z500 median %.0f) - x10" % np.nanmedian(f["z500"]))
             for p in LEVELS + XLEV: f["z%d" % p] = f["z%d" % p] * 10.0
-        for a in ("tp", "rain", "fzra", "pl", "snow"): f[a] = np.maximum(0, R(a, mm))
+        # amounts since the last step: total now - total then (a step without the totals: shared out at the next one)
+        if "tpT" in F:
+            cur = {key: R(key, mm) for key, *_ in ACC_W if key in F}; share = 1.0 / (len(pend) + 1)
+            for a in ACC: f[a] = np.maximum(0, cur[a + "T"] - prevT[a + "T"]) * share if (a + "T") in cur and (a + "T") in prevT else (np.full(G["shape"], np.nan, np.float32) if a == "tp" else np.zeros(G["shape"], np.float32))
+            for a in ACC: prevT[a + "T"] = cur.get(a + "T", prevT.get(a + "T"))
+            fill = pend; pend = []
+        else:
+            for a in ACC: f[a] = np.full(G["shape"], np.nan, np.float32)
+            fill = []; pend.append(k)
         # snowfall as water: what is not rain, freezing rain or ice pellets (the Datamart "Snow" may be depth, not water)
         f["sf"] = np.maximum(0, f["tp"] - np.nan_to_num(f["rain"]) - np.nan_to_num(f["fzra"]) - np.nan_to_num(f["pl"]))
+        for kk in fill:   # the steps that had no totals get the same share
+            for n in ("tp", "sf", "fzra", "pl"):
+                t_, sc, off, tr = next(v[1:] for v in VARS if v[0] == n); mp[n][kk] = pack(t_, sc, off, tr, f[n])
         # cloud layers from the humidity (the levels above the ground): low 1000-850 hPa, mid 700-500, high 300-250
         def cov(levs):
             c = np.zeros(G["shape"], np.float32)
@@ -336,6 +362,8 @@ def main():
     pool.shutdown()
     log("downloaded %.0f MB in %d s" % (nbytes / 1e6, time.time() - t00))
     if missing: log("missing files:", json.dumps({str(h): m for h, m in list(missing.items())[:6]}), "(%d steps with gaps)" % len(missing))
+    if held: log("filled from the step before (missing at that step):", json.dumps(held))
+    if pend: log("no precipitation totals at the last %d steps" % len(pend))
     write(run, elev, mp)
 
 def write(run, elev, mp):
