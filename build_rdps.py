@@ -322,7 +322,9 @@ def main():
         f["td2"] = np.minimum(f["td2"], f["t2"])
         f["u10"], f["v10"] = wind("U10", "V10")
         u80, v80 = wind("U80", "V80"); u120, v120 = wind("U120", "V120"); f["u100"], f["v100"] = (u80 + u120) / 2, (v80 + v120) / 2
-        f["gust"] = R("gust", kt); f["tcc"] = R("tcc", pct); f["cape"] = R("cape"); f["cape"] = np.where(np.isfinite(f["cape"]), np.maximum(f["cape"], 0), np.where(np.isfinite(f["t2"]), 0.0, np.nan)).astype(np.float32);   # (2026-12-15, CN) no-CAPE points come as missing: 0 J/kg wherever the model has data (wx.html then draws the CAPE line) f["tclw"] = R("tclw")
+        f["gust"] = R("gust", kt); f["tcc"] = R("tcc", pct); f["cape"] = R("cape"); f["tclw"] = R("tclw")
+        # (2026-12-15, CN) no-CAPE points come as missing: 0 J/kg wherever the model has data (wx.html then draws the CAPE line)
+        f["cape"] = np.where(np.isfinite(f["cape"]), np.maximum(f["cape"], 0), np.where(np.isfinite(f["t2"]), 0.0, np.nan)).astype(np.float32)
         for p in LEVELS + XLEV:
             f["t%d" % p], f["r%d" % p], f["z%d" % p] = R("t%d" % p, kelvin), np.clip(R("r%d" % p), 0, 100), R("z%d" % p, metres)
             f["u%d" % p], f["v%d" % p] = wind("U%d" % p, "V%d" % p)
