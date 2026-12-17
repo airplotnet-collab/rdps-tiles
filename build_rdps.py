@@ -221,6 +221,21 @@ VARS += [("av500", "i1", 0.5, 20.0, "lin")]
 LLJAX = []   # (2026-12-08) the jet core lines per step -> wx/llj.json
 DVARS = [("icg", "u1", 1.0, 0.0, "lin"), ("icgb", "u1", 2.0, 0.0, "lin"), ("icgt", "u1", 2.0, 0.0, "lin"),
          ("trb", "u1", 1.0, 0.0, "lin"), ("trbb", "u1", 2.0, 0.0, "lin"), ("trbt", "u1", 2.0, 0.0, "lin"), ("fzl", "u1", 2.0, 0.0, "lin")]
+# (2026-12-16, CN) the turbulence as three separate layers (icing_turb.turbulence_layers), as Airplot's ECMWF tiles: trl surface-based (MECH / LEE), trm shear
+# below FL180 (WS), trh FL180 and above (CAT)
+for _k in ("trl", "trm", "trh"): DVARS += [(_k, "u1", 1.0, 0.0, "lin"), (_k + "b", "u1", 2.0, 0.0, "lin"), (_k + "t", "u1", 2.0, 0.0, "lin")]
+
+
+def tile_terrain(elev):
+    """(2026-12-16, CN) icing_turb.terrain() worked out on all the tiles joined into one map (a ridge in the next tile counts), cut back to the tiles."""
+    T = G["tiles"]; N = max(a for a, _ in T) + TILE; S = min(a for a, _ in T); W = min(b for _, b in T); E = max(b for _, b in T) + TILE
+    nr, nc = int(round((N - S) / RES)) + 1, int(round((E - W) / RES)) + 1; big = np.zeros((nr, nc), np.float32)
+    at = [(int(round((N - a - TILE) / RES)), int(round((b - W) / RES))) for a, b in T]
+    for i, (r, c) in enumerate(at): big[r:r + TP, c:c + TP] = np.nan_to_num(elev[i])
+    ter = icing_turb.terrain(big, (N - np.arange(nr) * RES)[:, None], RES)
+    return {k: np.stack([v[..., r:r + TP, c:c + TP] for r, c in at], axis=v.ndim - 2) for k, v in ter.items()}
+
+
 PVARS = []
 for p in PLEV:   # (2026-12-07) + 970 / 950 / 900 hPa
     PVARS += [("t%d" % p, "i2", 0.1, 0.0, "lin"), ("r%d" % p, "u1", 1.0, 0.0, "lin"), ("z%d" % p, "i2", 1.0, 0.0, "lin"),
@@ -283,7 +298,7 @@ def main():
         except Exception as e:
             log("  last run not readable:", str(e)[:80])
     # download, by step (in parallel), and decode / regrid / pack each step as it comes
-    ZDAM = [False]; elev = None; mp = None; dp = None; pp = None; units_seen = {}; t00 = time.time(); nbytes = 0; missing = {}
+    ZDAM = [False]; TER = None; elev = None; mp = None; dp = None; pp = None; units_seen = {}; t00 = time.time(); nbytes = 0; missing = {}
     def fetch(h):
         out = {}
         jobs = [(k, url_of(run, h, var, lvl)) for k, var, lvl in wanted(h)] + ([("WS10", url_of(run, h, "WindSpeed", "AGL-10m")), ("WD10", url_of(run, h, "WindDir", "AGL-10m"))] if h == 3 else [])
@@ -383,10 +398,11 @@ def main():
             if W(850) is not None: L[("w", 925)] = W(850) * 0.75; L[("w", 1000)] = W(850) * 0.4
             t2 = f["t2"]
             ic = icing_turb.icing(L, elev, t2, f["cape"], f["tp"] if h > 0 else None, f["sf"] if h > 0 else None, f["lcc"], f["mcc"], G["lat"], RES)
-            tr_ = icing_turb.turbulence(L, elev, f["u10"], f["v10"], f["gust"], G["lat"], RES)
+            if TER is None: TER = tile_terrain(elev)   # (the first step with the ground height)
+            tr_ = icing_turb.turbulence_layers(L, elev, f["u10"], f["v10"], f["gust"], G["lat"], RES, TER)
             fz = icing_turb.freezing_level(L, elev, t2)
             out = np.isnan(t2)
-            for n, a in zip(("icg", "icgb", "icgt", "trb", "trbb", "trbt", "fzl"), list(ic) + list(tr_) + [fz]):
+            for n, a in list(zip(("icg", "icgb", "icgt"), ic)) + list(tr_.items()) + [("fzl", fz)]:
                 a = np.where(out, np.nan, a); t, sc, off, tr = next(v[1:] for v in DVARS if v[0] == n); dp[n][k] = pack(t, sc, off, tr, a)
         except Exception as e:
             log("  +%d h icing / turbulence failed: %s" % (h, e))
