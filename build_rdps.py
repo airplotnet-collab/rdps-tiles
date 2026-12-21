@@ -460,6 +460,14 @@ def write(run, elev, mp, dp, pp):
         json.dump({"run": rs, "made": made, "steps": STEPS, "axes": LLJAX,
                    "note": "low-level jet core lines (llj.py): per step a list of {k: core speed kt, p: [lat, lon, ...] upstream to downstream}"}, open(OUT + "/wx/llj.json", "w"), separators=(",", ":"))
         log("llj.json %d kB, %d jet core lines" % (os.path.getsize(OUT + "/wx/llj.json") / 1e3, sum(len(a) for a in LLJAX)))
+    # (2026-12-21, CN) the small tiles for the GFA weather / isobars / total cloud (small_tiles.py): only their variables, 8 steps (21 h) a file,
+    # and an overview with every 2nd point (0.2 deg) for a wide view. The full t/ tiles stay for the forecast chart, the tephigram and zoomed-in pages.
+    try:
+        import small_tiles
+        ti = {t: i for i, t in enumerate(tiles)}
+        meta["small"] = small_tiles.write(OUT + "/wx", VARS, MISSING, lambda nm, k0, k1, tl: mp[nm][k0:k1 + 1, ti[tl]], lambda tl: elev_p[ti[tl]], tiles, NS, 7, TP, RES, thin=2, log=log)
+    except Exception as e:
+        log("small tiles failed (the pages read the full tiles):", repr(e))
     json.dump(meta, open(OUT + "/wx/meta.json", "w"))
     pmeta = {"model": "RDPS", "source": "Environment and Climate Change Canada RDPS 10 km, thinned to 0.2 deg", "attribution": ATTR, "run": rs, "made": made,
              "steps": STEPS, "levels": PLEV, "wlevels": WLEV[:3], "tile": TILE, "res": PRES, "n": PTP, "dir": "p/", "tiles": ["%d_%d" % t for t in tiles],
